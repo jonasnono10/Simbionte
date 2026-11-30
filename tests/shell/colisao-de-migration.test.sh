@@ -381,8 +381,15 @@ pr_no_principal() { # $1 = número do PR, $2 = nome da migration que a cabeça d
   done
   [ "$push_ok" = 1 ] || { echo "pr_no_principal: push para refs/pull/$1/head falhou 3x" >&2; exit 90; }
 }
-gate_prs() { # $1 = PRs abertos, $2 = clone, $3 = ref de PR sintético (opcional)
-  ( export FAKE_GH_PRS="$1" GITHUB_REF="${3:-}"; cd "$2" && bash scripts/checar-colisao-de-migration.sh origin/main 2>&1 )
+gate_prs() { # $1 = PRs abertos que o gh falso lista, $2 = clone, $3 = ref sintética opcional
+  # O Actions exporta GITHUB_REF=refs/pull/N/merge com o N DESTE PR. O gate tira
+  # esse número da população para o PR não se acusar. Sem limpar aqui, o cenário
+  # cujo número coincide com o PR que roda a suíte deixa de ser "outro PR" —
+  # medido no #11, caso 26 (o sintético também era o 11): o aviso sumiu e a
+  # saída foi "O seu fica fora: #11".
+  ( if [ -n "${3:-}" ]; then export GITHUB_REF="$3"; else unset GITHUB_REF; fi
+    export FAKE_GH_PRS="$1"
+    cd "$2" && bash scripts/checar-colisao-de-migration.sh origin/main 2>&1 )
 }
 pr_no_principal 7 "20260917100000_0276_do_fork.sql"
 pr_no_principal 9 "20260917120000_0400_abandonado.sql"
@@ -641,6 +648,26 @@ assert_exit "$code" 0 "a falha transiente de checkout é absorvida"
 assert_exit "$(wc -l < "$n33" | tr -d ' ')" 2 "e absorvida REPETINDO o clone, não aceitando o da 1ª tentativa"
 if [ -n "$(ls "$d/supabase/migrations/" 2>/dev/null)" ]; then ok "a árvore chega inteira"
 else falha "a árvore chega inteira" "supabase/migrations vazio: seguiu com o clone pela metade"; fi
+
+echo "34. mapeamento explícito 0623→9593 e 0627→9594 no fork passa 1:1, e qualquer colisão nova reprova"
+c="$TMP/c34"; clonar "$c"; git -C "$c" switch -q -c base-upstream
+migrar "$c" "20261009175100_0623_pedido_sem_conector_nativo_vira_origem_generica.sql"
+migrar "$c" "20261009235900_0627_cor_da_marca_no_tema_escuro.sql"
+commit "$c" "upstream com 0623 e 0627"
+git -C "$c" switch -q -c fork-integrado HEAD~1
+migrar "$c" "20261003212120_0623_business_profile_persistence.sql"
+migrar "$c" "20261010020447_0627_business_profile_manifest_authority.sql"
+migrar "$c" "20261009175100_9593_pedido_sem_conector_nativo_vira_origem_generica.sql"
+migrar "$c" "20261009235900_9594_cor_da_marca_no_tema_escuro.sql"
+commit "$c" "fork com 0623/0627 preservadas e upstream remapeadas para 9593/9594"
+saida="$(cd "$c" && bash "$GATE_ORIGEM" base-upstream 2>&1)"; code=$?
+assert_exit "$code" 0 "pares exatos 0623/9593 e 0627/9594 passam contra base-upstream"
+# Qualquer outro arquivo em 0623, 0627 ou fora deles continua reprovando
+migrar "$c" "20261130000100_0623_terceiro_nao_autorizado.sql"
+commit "$c" "terceiro arquivo colidindo em 0623"
+saida="$(cd "$c" && bash "$GATE_ORIGEM" base-upstream 2>&1)"; code=$?
+assert_exit "$code" 1 "terceiro arquivo com NNNN=0623 continua reprovando"
+assert_contains "$saida" "NNNN=0623" "aponta NNNN=0623 na falha"
 
 echo
 if [ "$falhas" = 0 ]; then echo "colisao-de-migration: $casos casos, todos verdes"; exit 0

@@ -380,6 +380,36 @@ while IFS= read -r nome; do
 
   colisao_n="$(grep -E "^[0-9]{14}_${nnnn}_.+\.sql$" <<<"$base_arvore" || true)"
   colisao_t="$(grep -E "^${ts}_[0-9]{4}_.+\.sql$" <<<"$base_arvore" || true)"
+
+  # Mapeamento explícito de colisão de NNNN no fork SIMBIONTE:
+  # As migrations publicadas do fork (0623, 0627) são imutáveis; as duas importadas do
+  # upstream com os mesmos números foram remapeadas para 9593 e 9594 preservando
+  # timestamp e SQL. A exclusão é 1:1 pelos nomes exatos — qualquer outro arquivo com
+  # 0623, 0627, 9593, 9594 ou outro NNNN/timestamp continua reprovando.
+  if [ -n "$colisao_n" ]; then
+    case "$nome" in
+      20261003212120_0623_business_profile_persistence.sql)
+        if grep -qxF "20261009175100_9593_pedido_sem_conector_nativo_vira_origem_generica.sql" <<<"$head_arvore"; then
+          colisao_n="$(grep -vxF "20261009175100_0623_pedido_sem_conector_nativo_vira_origem_generica.sql" <<<"$colisao_n" || true)"
+        fi
+        ;;
+      20261010020447_0627_business_profile_manifest_authority.sql)
+        if grep -qxF "20261009235900_9594_cor_da_marca_no_tema_escuro.sql" <<<"$head_arvore"; then
+          colisao_n="$(grep -vxF "20261009235900_0627_cor_da_marca_no_tema_escuro.sql" <<<"$colisao_n" || true)"
+        fi
+        ;;
+    esac
+  fi
+  if [ -n "$colisao_t" ]; then
+    case "$nome" in
+      20261009175100_9593_pedido_sem_conector_nativo_vira_origem_generica.sql)
+        colisao_t="$(grep -vxF "20261009175100_0623_pedido_sem_conector_nativo_vira_origem_generica.sql" <<<"$colisao_t" || true)"
+        ;;
+      20261009235900_9594_cor_da_marca_no_tema_escuro.sql)
+        colisao_t="$(grep -vxF "20261009235900_0627_cor_da_marca_no_tema_escuro.sql" <<<"$colisao_t" || true)"
+        ;;
+    esac
+  fi
   if [ -n "$colisao_n" ]; then
     lista="$(tr '\n' ' ' <<<"$colisao_n" | sed 's/ *$//')"
     echo "::error file=$caminho::NNNN=$nnnn já existe em '$BASE': $lista"

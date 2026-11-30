@@ -18,7 +18,7 @@ describe("colisão de migrations: o harness controla seu contexto GitHub", () =>
     const output = result.stdout + result.stderr;
     expect(result.error, output).toBeUndefined();
     expect(result.status, output).toBe(0);
-    expect(output).toContain("colisao-de-migration: 111 casos, todos verdes");
+    expect(output).toContain("colisao-de-migration: 114 casos, todos verdes");
     expect(output).not.toContain("  ✗ ");
     expect(output).toContain("✓ NNNN já tomado na base reprova");
     expect(output).toContain("✓ NNNN livre passa");

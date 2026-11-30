@@ -167,6 +167,24 @@ describe("mapas de arquitetura — coerência interna", () => {
     ).toContain("telaauditoria");
   });
 
+  it("retomar ao devolver está no mapa: nenhuma peça é ilha e a decisão cede ao follow-up", () => {
+    // DoD 13 para a retomada ao devolver: a opção da tela chega ao consumidor do
+    // evento, ele CEDE a vez à reatividade (uma voz só) e o turno passa pelos
+    // guards de sempre — sem portão de envio próprio.
+    const m = JSON.parse(
+      fs.readFileSync(path.join(DIR, "escalacao-ciclo-humano.architecture.json"), "utf8"),
+    ) as Mapa;
+    const arestas = m.edges ?? [];
+    const grau = (id: string) => arestas.filter((e) => e.from === id || e.to === id).length;
+    const liga = (de: string, para: string) => arestas.some((e) => e.from === de && e.to === para);
+    for (const peca of ["opcaoRetomar", "retomadaAoDevolver", "falaDaEquipe", "turnoDeRetomada"]) {
+      expect(grau(peca), `${peca} com menos de 2 arestas — é ilha pelo invariante 1`).toBeGreaterThanOrEqual(2);
+    }
+    expect(liga("evento", "retomadaAoDevolver"), "o consumidor não lê o sinal da devolução").toBe(true);
+    expect(liga("retomadaAoDevolver", "reactivity"), "a decisão não declara que cede ao follow-up").toBe(true);
+    expect(liga("turnoDeRetomada", "guarda"), "o turno de retomada escapa dos guards de envio").toBe(true);
+  });
+
   it("o índice de atrito está no mapa, e com mais de duas arestas", () => {
     // O caso concreto do DoD 13 para o trabalho desta branch. Genérico demais
     // não guardaria nada: "algum mapa existe" é verdade desde sempre.
@@ -234,6 +252,23 @@ describe("mapas de arquitetura — coerência interna", () => {
       expect(liga(de, para), porque).toBe(true);
     }
     expect(texto, "o mapa ainda diz que a chave está travada").not.toContain("MODULOS_AINDA_NAO_LIGAVEIS");
+  });
+
+  it("o Asaas entra no mesmo encaixe: Pix e boleto recorrentes, aviso com token que só acorda a leitura", () => {
+    const texto = fs.readFileSync(path.join(DIR, "cobranca-do-revendedor.architecture.json"), "utf8");
+    const m = JSON.parse(texto) as { nodes: Array<{ id: string; lane: string }>; edges: NonNullable<Mapa["edges"]> };
+    const liga = (de: string, para: string) => m.edges.some((e) => e.from === de && e.to === para);
+    expect(m.nodes.find((n) => n.id === "asaas")?.lane, "o Asaas não está na raia do provedor").toBe("provedor");
+    for (const [de, para, porque] of [
+      ["adaptador", "asaas", "o app não fala com o Asaas"],
+      ["asaas", "rotaWebhook", "o aviso do Asaas não chega"],
+      ["billing", "asaas", "a empresa não tem onde pagar por Pix ou boleto"],
+      ["hub", "asaas", "o suspenso não paga a cobrança do Asaas"],
+      ["telaConexao", "asaas", "o dono não tem onde conectar o Asaas"],
+    ] as const) {
+      expect(liga(de, para), porque).toBe(true);
+    }
+    expect(texto, "o card ainda diz que o Asaas é da PR 3b").not.toContain("Asaas (PR 3b)");
   });
 
   it("a suspensão que suspende está no mapa, e nenhuma peça dela é ilha", () => {
