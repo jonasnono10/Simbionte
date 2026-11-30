@@ -60,6 +60,7 @@ que vieram da raiz estão igualmente indexados.
 | [`HANDOFF-provedores-de-ia.md`](HANDOFF-provedores-de-ia.md) | HANDOFF — Provedores de IA: painel, logs e OpenRouter |
 | [`HANDOFF-silencio-retomada-humana-nao-gruda.md`](HANDOFF-silencio-retomada-humana-nao-gruda.md) | HANDOFF — o silêncio de 3h da retomada humana não gruda no banco |
 | [`HANDOFF-sistema-vivo-consertos.md`](HANDOFF-sistema-vivo-consertos.md) | HANDOFF — Consertos sob a doutrina do Sistema Vivo |
+| [`HANDOFF-simbionte-integracao-e-f2-3d2.md`](HANDOFF-simbionte-integracao-e-f2-3d2.md) | HANDOFF — Fork SIMBIONTE: integração upstream e próximo Apply controlado |
 | [`HANDOFF-tres-papeis.md`](HANDOFF-tres-papeis.md) | HANDOFF — Os três papéis do agente (Conversador · Operador · Segurança) |
 | [`HANDOFF-wave1-devvivo.md`](HANDOFF-wave1-devvivo.md) | Waves 1 e 2 — DevVivo · 2026-07-24 |
 

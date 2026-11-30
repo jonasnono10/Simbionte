@@ -132,9 +132,29 @@ function criarBody(sobrescreve: Record<string, unknown> = {}) {
   };
 }
 
+/**
+ * Cliente admin que só responde a leitura do modo de visibilidade (`organizations`).
+ * A criação do aviso não lê a org no caminho de token, mas a rota lê o `settings`
+ * da org sempre que o ator é usuário e o corpo não manda responsável.
+ */
+function adminDaOrg(settings: Record<string, unknown>) {
+  const admin = {
+    from() {
+      const q = {
+        select: () => q,
+        eq: () => q,
+        maybeSingle: async () => ({ data: { settings }, error: null }),
+      };
+      return q;
+    },
+  };
+  return admin as never;
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   authOk();
+  vi.mocked(createAdminClient).mockReturnValue(adminDaOrg({}));
 });
 
 describe("POST /api/v1/leads — aviso de negócio aberto duplicado", () => {
@@ -268,7 +288,15 @@ describe("POST /api/v1/leads — responsável padrão do Atendente no modo 'own'
 
     expect(res.status).toBe(201);
     expect(donoEnviado()).toBe(USER);
-    expect(filtros).toEqual([{ tabela: "organizations", coluna: "id", valor: ORG }]);
+    // A lista é o que o handler LEU, na ordem: o modo vem de `organizations`
+    // (é isto que este caso prova) e o #2591 acrescenta a leitura da carteira
+    // do contato — com os dois `.eq` de org junto, porque este client é
+    // service-role e não tem RLS atrás.
+    expect(filtros).toEqual([
+      { tabela: "organizations", coluna: "id", valor: ORG },
+      { tabela: "contacts", coluna: "id", valor: CONTATO },
+      { tabela: "contacts", coluna: "organization_id", valor: ORG },
+    ]);
   });
 
   it("Atendente em 'own' pedindo um COLEGA de responsável → o pedido segue como veio (a regra recusa)", async () => {

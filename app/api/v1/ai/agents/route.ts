@@ -4,8 +4,10 @@ import { requireSupportWrite } from "@/lib/impersonate/support";
  *                            Inclui kind, priority, published_version_id, paused_at, operation_mode, operation_revision, archived_at,
  *                            e o provider/model da VERSÃO PUBLICADA (ver abaixo).
  *                            Filtro `?include_archived=true` opcional.
- * POST /api/v1/ai/agents  — create agent (admin). UM caminho de escrita.
- *                            Mode A (corpo legado, Spec 05 / EPIC-06): body sem
+ * POST /api/v1/ai/agents  — create agent (admin). Dois canais.
+ *                            Voz (channel: "voice"): cria cadastro desativado,
+ *                              sem versão. A telefonia usa o próprio cadastro.
+ *                            WhatsApp, Mode A (Spec 05 / EPIC-06): body sem
  *                              `version` → o corpo é CONVERTIDO num `version`
  *                              (ver `corpoLegadoComoCorpoDeCriacao`) e segue o
  *                              mesmo bloco
@@ -29,16 +31,71 @@ import { ok, fail } from "@/lib/api/wrappers";
 import { audit } from "@/lib/audit";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { mcpAgentDraftRecords } from "@/lib/ai/agents/create-draft";
+import {
+  CODIGO_NOME_DE_AGENTE_EM_USO,
+  NOME_DE_AGENTE_EM_USO,
+  ehNomeDeAgenteRepetido,
+} from "@/lib/ai/agents/nome-repetido";
 import { codigoDoEscopo, mensagemDoEscopo, validarEscopoDaVersao } from "@/lib/ai/agents/escopo";
-import { agentCreateSchema } from "@/lib/ai/guardrails-schema";
+import { agentCreateSchema, agenteDeVozCreateSchema } from "@/lib/ai/guardrails-schema";
 import { corpoLegadoComoCorpoDeCriacao } from "@/lib/ai/agents/legado-para-versao";
+import { escolherModeloNoCatalogo } from "@/lib/ai/agents/escolher-modelo";
 import { agentMcpCreateSchema } from "@/lib/ai/agents/validation";
+import {
+  logarResolucaoDeModelo,
+  resolverParEfetivo,
+  type LlmDaOrganizacao,
+} from "@/lib/ai/par-provedor-modelo";
+import { logger } from "@/lib/logger";
 import { traduzir } from "@/lib/i18n/dicionario";
 
 export const dynamic = "force-dynamic";
 
+/**
+ * O `settings.llm` da organização — o provedor e o modelo que o produto usa
+ * quando ninguém escolheu outro.
+ *
+ * Nunca lança: leitura que falha devolve `null` com o motivo no log, e a
+ * resolução segue para a compatibilidade explícita do produto. Mesma doutrina
+ * de `llmDaOrganizacao` em `lib/ai/gateway-binding.ts` — um clone sem o baseline
+ * aplicado não pode deixar de criar agente por causa de uma consulta a mais.
+ *
+ * O client é o ADMIN (service role) com filtro programático por organização:
+ * `organizations` só aceita escrita de platform admin, e a leitura por client de
+ * sessão casaria zero linhas devolvendo SUCESSO (a armadilha medida em
+ * `lib/ai/pontos/padrao-da-organizacao.ts`).
+ */
+async function lerLlmDaOrganizacao(
+  admin: ReturnType<typeof createAdminClient>,
+  organizationId: string,
+): Promise<LlmDaOrganizacao | null> {
+  try {
+    const { data, error } = await admin
+      .from("organizations")
+      .select("settings")
+      .eq("id", organizationId)
+      .maybeSingle();
+    if (error) {
+      logger.warn("[ai/agents] não consegui ler o provedor da organização", {
+        organization_id: organizationId,
+        motivo: error.message,
+      });
+      return null;
+    }
+    return ((data?.settings as { llm?: LlmDaOrganizacao } | null)?.llm ?? null) as
+      | LlmDaOrganizacao
+      | null;
+  } catch (erro) {
+    logger.warn("[ai/agents] falha ao ler o provedor da organização", {
+      organization_id: organizationId,
+      motivo: erro instanceof Error ? erro.name : typeof erro,
+    });
+    return null;
+  }
+}
+
 const AGENT_COLUMNS =
-  "id, organization_id, name, description, model, system_prompt, is_active, is_default, kind, priority, published_version_id, paused_at, operation_mode, operation_revision, archived_at, config, guardrails, active_kb_version_id, created_at, updated_at";
+  "id, organization_id, name, description, model, system_prompt, is_active, is_default, kind, channel, priority, published_version_id, paused_at, operation_mode, operation_revision, archived_at, config, guardrails, active_kb_version_id, created_at, updated_at";
 
 /**
  * As mesmas colunas MAIS o join da versão publicada — só para a LISTAGEM.
@@ -57,7 +114,7 @@ const AGENT_COLUMNS_COM_VERSAO =
   ", versao_publicada:ai_agent_versions!ai_agents_published_version_id_fkey(provider, model)";
 
 const VERSION_COLUMNS =
-  "id, organization_id, agent_id, version_number, system_prompt, provider, model, credential_id, tool_ids, trigger_config, channel_session_id, max_steps, token_budget, cost_budget_cents, history_message_window, history_token_window, handoff_keywords, handoff_tool_enabled, handoff_legal_enabled, proposal_ai_draft_enabled, cases_enabled, split_messages, split_max_chars, followup, operator_enabled, operator_model, operator_tool_ids, status, published_at, superseded_at, created_at, created_by,pipeline_ids,knowledge_source_ids,provisioning_origin,inbound_debounce_ms";
+  "id, organization_id, agent_id, version_number, system_prompt, provider, model, credential_id, tool_ids, trigger_config, channel_session_id, max_steps, token_budget, cost_budget_cents, history_message_window, history_token_window, handoff_keywords, handoff_tool_enabled, handoff_legal_enabled, proposal_ai_draft_enabled, cases_enabled, split_messages, split_max_chars, followup, voz_enabled, voz_quando, operator_enabled, operator_model, operator_tool_ids, status, published_at, superseded_at, created_at, created_by,pipeline_ids,knowledge_source_ids,skill_names,image_vision_enabled,provisioning_origin,inbound_debounce_ms,reply_min_interval_ms";
 
 // ---------------------------------------------------------------------------
 // GET — list
@@ -96,6 +153,13 @@ export async function GET(req: NextRequest): Promise<Response> {
 // POST — create
 // ---------------------------------------------------------------------------
 
+function falhaAoCriarAgente(erro: unknown, t: (texto: string) => string, requestId: string) {
+  if (ehNomeDeAgenteRepetido(erro)) {
+    return fail(CODIGO_NOME_DE_AGENTE_EM_USO, t(NOME_DE_AGENTE_EM_USO), 409, { requestId });
+  }
+  return fail("internal_error", "Erro ao criar agent.", 500, { requestId });
+}
+
 export async function POST(req: NextRequest): Promise<Response> {
   const supportDenied = await requireSupportWrite();
   if (supportDenied) return supportDenied;
@@ -124,6 +188,45 @@ export async function POST(req: NextRequest): Promise<Response> {
     return fail("invalid_request", t("Body JSON inválido."), 400, { requestId });
   }
 
+  if (typeof rawBody === "object" && rawBody !== null && "channel" in rawBody && rawBody.channel === "voice") {
+    const parsed = agenteDeVozCreateSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return fail("validation_failed", t("Campos inválidos."), 422, {
+        requestId,
+        details: parsed.error.flatten(),
+      });
+    }
+
+    // O runtime da telefonia lê o cadastro, e o editor de voz o altera
+    // diretamente. Começa desligado até que o administrador o configure.
+    const { data: agent, error } = await createAdminClient()
+      .from("ai_agents")
+      .insert({
+        ...parsed.data,
+        organization_id: organizationId,
+        created_by: authUserId,
+        kind: "rag_bot",
+        is_active: false,
+        is_default: false,
+      })
+      .select(AGENT_COLUMNS)
+      .single();
+    if (error || !agent) return falhaAoCriarAgente(error, t, requestId);
+
+    void audit({
+      action: "ai_agent.created",
+      actorUserId: authUserId,
+      actorApiTokenId: authz.apiTokenId ?? null,
+      organizationId,
+      resourceType: "ai_agent",
+      resourceId: agent.id,
+      requestId,
+      metadata: { kind: agent.kind, channel: agent.channel },
+    });
+
+    return ok(agent, { status: 201, requestId });
+  }
+
   const wantsMcp =
     typeof rawBody === "object" &&
     rawBody !== null &&
@@ -131,7 +234,7 @@ export async function POST(req: NextRequest): Promise<Response> {
 
   const admin = createAdminClient();
 
-  // Dois formatos de corpo, UM caminho de escrita (issue #1357).
+  // No canal de mensagens: dois formatos de corpo, um caminho de escrita (#1357).
   //
   // O corpo legado — sem `version` — gravava `kind='rag_bot'` direto em
   // `ai_agents`, sem NENHUMA linha em `ai_agent_versions`. Era o formato que só
@@ -152,11 +255,58 @@ export async function POST(req: NextRequest): Promise<Response> {
         details: parseLegado.error.flatten(),
       });
     }
-    // `model` omitido mantém o default que o Modo A sempre gravou — não o
-    // DEFAULT da coluna, que é outro (`claude-sonnet-4-6`).
+    // ═══ O PAR (PROVEDOR, MODELO) DESTE AGENTE — issue #2377 ═══
+    //
+    // O corpo legado pode OMITIR `model`, e até aqui omitir injetava
+    // `anthropic/claude-sonnet-5` fixo. Numa instalação cujo provedor efetivo é
+    // OpenAI (ou OpenRouter, ou Google), o agente nascia com um id que aquele
+    // endereço não executa — o par cruzado nascia na ESCRITA, ficava gravado em
+    // `ai_agent_versions` e só aparecia no turno, longe da tela que mostra o
+    // provedor geral. Agora o par sai do MESMO ponto único que confere a
+    // execução (`lib/ai/par-provedor-modelo.ts`): o padrão da organização
+    // quando ele se sustenta, a compatibilidade EXPLÍCITA do provedor depois
+    // (a Anthropic do legado, e só ela), o catálogo do provedor efetivo em
+    // seguida — e, sem par sustentável, a criação é RECUSADA aqui, antes de
+    // qualquer insert.
+    const par = await resolverParEfetivo({
+      modeloInformado: parseLegado.data.model,
+      llmDaOrganizacao: await lerLlmDaOrganizacao(admin, organizationId),
+      lerModeloDoCatalogo: async (provider) => {
+        const escolha = await escolherModeloNoCatalogo(admin, provider);
+        return escolha !== null && escolha.escolhido ? escolha.modelId : null;
+      },
+    });
+    // O log estruturado da resolução: provedor, modelo, propósito e origem da
+    // configuração — nunca chave, prompt, telefone ou conteúdo de conversa. O
+    // propósito é `agent_turn` porque é ele que o modelo da versão executa
+    // (`lib/agent-engine/agent/agent-config.ts` lê o da versão publicada): um
+    // rótulo novo seria ponto oculto para o registro de IA.
+    logarResolucaoDeModelo(logger, {
+      organization_id: organizationId,
+      purpose: "agent_turn",
+      provider: par.provider,
+      model: par.model,
+      origem: par.ok ? par.origem : "sem_par_sustentavel",
+      ...(par.ok ? {} : { motivo: par.motivo }),
+    });
+    if (!par.ok) {
+      // A frase da recusa é LITERAL — chave montada em runtime não entra em
+      // dicionário nenhum e o `t()` com template é reprovado por
+      // `tests/unit/i18n-espanhol-cobre-a-tela.test.ts`. O motivo, que é
+      // diagnóstico e varia com a instalação, vai concatenado.
+      return fail(
+        "validation_failed",
+        `${t("Não foi possível definir o provedor e o modelo deste agente.")} ${par.motivo}. Nada foi criado.`,
+        422,
+        { requestId },
+      );
+    }
     corpo = corpoLegadoComoCorpoDeCriacao({
       ...parseLegado.data,
-      model: parseLegado.data.model ?? "anthropic/claude-sonnet-5",
+      // O par vai INTEIRO (`provedor/modelo`): a ponte do legado reparte na
+      // primeira barra, então um modelo de outro provedor deixa de cair no
+      // provedor padrão dela por omissão.
+      model: `${par.provider}/${par.model}`,
     });
     veioDoCorpoLegado = true;
   }
@@ -178,8 +328,7 @@ export async function POST(req: NextRequest): Promise<Response> {
     .insert({ ...records.agent, created_by: authUserId })
     .select(AGENT_COLUMNS)
     .single();
-  if (agentError || !agentRow)
-    return fail("internal_error", "Erro ao criar agent.", 500, { requestId });
+  if (agentError || !agentRow) return falhaAoCriarAgente(agentError, t, requestId);
   const { data: versionRow, error: versionError } = await admin
     .from("ai_agent_versions")
     .insert({ ...records.version, created_by: authUserId })
